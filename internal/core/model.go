@@ -13,25 +13,29 @@ import (
 )
 
 type Event struct {
-	ID          string    `json:"id"`
-	Environment string    `json:"environment"`
-	Tenant      string    `json:"tenant"`
-	OrderID     string    `json:"order_id"`
-	Partner     string    `json:"partner"`
-	PlacedAt    time.Time `json:"placed_at"`
-	Link        string    `json:"link"`
-	Kind        string    `json:"kind"`
-	Traffic     string    `json:"traffic"`
-	Origin      string    `json:"origin"`
-	TenantClass string    `json:"tenant_class"`
+	TrackingNumbers []string  `json:"-"` // Mutable source evidence, never part of the placement payload.
+	TrackingNumber  string    `json:"tracking_number,omitempty"`
+	ThreadTS        string    `json:"-"`
+	ID              string    `json:"id"`
+	Environment     string    `json:"environment"`
+	Tenant          string    `json:"tenant"`
+	OrderID         string    `json:"order_id"`
+	Partner         string    `json:"partner"`
+	PlacedAt        time.Time `json:"placed_at"`
+	Link            string    `json:"link"`
+	Kind            string    `json:"kind"`
+	Traffic         string    `json:"traffic"`
+	Origin          string    `json:"origin"`
+	TenantClass     string    `json:"tenant_class"`
 }
 
 type Policy struct {
-	Source         string    `json:"source"`
-	Channel        string    `json:"channel"`
-	Partner        string    `json:"partner"`
-	Activation     time.Time `json:"activation"`
-	NewStatePolicy string    `json:"new_state_policy,omitempty"`
+	FedExPostalCode string    `json:"fedex_postal_code,omitempty"`
+	Source          string    `json:"source"`
+	Channel         string    `json:"channel"`
+	Partner         string    `json:"partner"`
+	Activation      time.Time `json:"activation"`
+	NewStatePolicy  string    `json:"new_state_policy,omitempty"`
 }
 
 type Cursor struct {
@@ -101,7 +105,7 @@ func (p Policy) Eligibility(e Event) (bool, string) {
 	if e.Environment == "" || e.Kind == "" || e.Traffic == "" || e.Origin == "" || e.TenantClass == "" || e.Partner == "" {
 		return false, "unclassified"
 	}
-	if e.Environment != "production" || e.Kind != "first_placement" || e.Traffic != "production" || e.Origin != "partner_api" || e.TenantClass != "production" || e.Partner != p.Partner {
+	if e.Environment != "production" || (e.Kind != "first_placement" && e.Kind != "comparator_added") || e.Traffic != "production" || e.Origin != "partner_api" || e.TenantClass != "production" || e.Partner != p.Partner {
 		return false, "excluded"
 	}
 	u, err := url.Parse(e.Link)
@@ -116,7 +120,14 @@ func (p Policy) Eligibility(e Event) (bool, string) {
 	return true, ""
 }
 func (p Policy) Key(e Event) string {
-	b, _ := json.Marshal([]string{p.Source, e.Environment, e.Tenant, e.OrderID, e.Kind, p.Channel})
+	parts := []string{p.Source, e.Environment, e.Tenant, e.OrderID, e.Kind, p.Channel}
+	if e.Kind == "comparator_added" {
+		parts = append(parts, e.ID)
+	}
+	if e.Kind == "fedex_possible" {
+		parts = append(parts, e.TrackingNumber)
+	}
+	b, _ := json.Marshal(parts)
 	h := sha256.Sum256(b)
 	return hex.EncodeToString(h[:])
 }

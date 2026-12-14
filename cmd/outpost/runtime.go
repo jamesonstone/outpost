@@ -12,15 +12,25 @@ import (
 	"time"
 
 	"github.com/jamesonstone/outpost/internal/config"
+	"github.com/jamesonstone/outpost/internal/fedex"
 	"github.com/jamesonstone/outpost/internal/service"
 )
 
 func serve(ctx context.Context, e *service.Engine, c config.Config) error {
+	mux := http.NewServeMux()
+	if c.FedExPostalCode != "" {
+		secret := os.Getenv("OUTPOST_FEDEX_TOKEN")
+		if len(secret) < 26 || len(secret) > 100 {
+			return errors.New("invalid FedEx webhook token")
+		}
+		mux.Handle("/fedex/inbound", fedex.Handler(secret, c.FedExPostalCode, func(p fedex.Parcel) error {
+			return e.Store.ObserveParcel(p.TrackingNumber, p.ShippedAt, p.References, time.Now().UTC())
+		}))
+	}
 	listener, err := net.Listen("tcp", c.Listen)
 	if err != nil {
 		return errors.New("health listener failed")
 	}
-	mux := http.NewServeMux()
 	mux.HandleFunc("/healthz", func(w http.ResponseWriter, r *http.Request) { w.Write([]byte("ok\n")) })
 	mux.HandleFunc("/readyz", func(w http.ResponseWriter, r *http.Request) {
 		now := time.Now().UTC()
@@ -54,7 +64,7 @@ func serve(ctx context.Context, e *service.Engine, c config.Config) error {
 		fmt.Fprintf(w, "outpost_safety_paused %d\noutpost_effective_activation_timestamp_seconds %d\n", paused, s.EffectiveActivation.Unix())
 		fmt.Fprintf(w, "outpost_pending %d\noutpost_sending %d\noutpost_delivered %d\noutpost_failed %d\noutpost_conflicts %d\noutpost_classification_exceptions %d\noutpost_attempts_total %d\noutpost_ambiguous_total %d\noutpost_oldest_pending_seconds %f\noutpost_last_sweep_age_seconds %f\noutpost_dispatch_enabled %d\n", s.Pending, s.Sending, s.Delivered, s.Failed, s.Conflicts, s.Exceptions, s.Attempts, s.Ambiguous, s.OldestPendingSeconds, age, enabled)
 	})
-	server := &http.Server{Handler: mux, ReadHeaderTimeout: 5 * time.Second, WriteTimeout: 10 * time.Second, IdleTimeout: 30 * time.Second}
+	server := &http.Server{Handler: mux, ReadTimeout: 10 * time.Second, ReadHeaderTimeout: 5 * time.Second, WriteTimeout: 10 * time.Second, IdleTimeout: 30 * time.Second}
 	errCh := make(chan error, 1)
 	go func() { errCh <- server.Serve(listener) }()
 	workerCtx, cancel := context.WithCancel(ctx)

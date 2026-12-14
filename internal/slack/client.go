@@ -22,6 +22,7 @@ const responseLimit = 64 * 1024
 
 var channelID = regexp.MustCompile(`^[CG][A-Z0-9]+$`)
 var timestamp = regexp.MustCompile(`^[0-9]+\.[0-9]+$`)
+var trackingNumber = regexp.MustCompile(`^[0-9]{12,22}$`)
 var escape = strings.NewReplacer("&", "&amp;", "<", "&lt;", ">", "&gt;")
 
 // Client sends one attempt. The dispatcher owns durable retries and ambiguity.
@@ -44,6 +45,7 @@ type Client struct {
 var _ core.Destination = (*Client)(nil)
 
 type message struct {
+	ThreadTS       string `json:"thread_ts,omitempty"`
 	Channel        string `json:"channel"`
 	Text           string `json:"text"`
 	Parse          string `json:"parse"`
@@ -74,7 +76,7 @@ func (c *Client) Send(ctx context.Context, event core.Event) (core.Receipt, erro
 	if err := c.Verify(ctx); err != nil {
 		return core.Receipt{}, err
 	}
-	payload, _ := json.Marshal(message{Channel: c.Channel, Text: text, Parse: "none"})
+	payload, _ := json.Marshal(message{Channel: c.Channel, Text: text, Parse: "none", ThreadTS: event.ThreadTS})
 	endpoint := c.Endpoint
 	if endpoint == "" {
 		endpoint = defaultEndpoint
@@ -129,6 +131,9 @@ func (c *Client) Send(ctx context.Context, event core.Event) (core.Receipt, erro
 }
 
 func render(e core.Event) (string, bool) {
+	if e.ThreadTS != "" && !timestamp.MatchString(e.ThreadTS) {
+		return "", false
+	}
 	if e.OrderID == "" || e.Partner == "" || e.PlacedAt.IsZero() {
 		return "", false
 	}
@@ -143,8 +148,24 @@ func render(e core.Event) (string, bool) {
 	}
 	// A pipe must not become a Slack link-label separator.
 	safeLink := strings.ReplaceAll(escape.Replace(link.String()), "|", "%7C")
-	return "Order ID: " + escape.Replace(e.OrderID) + "\nPartner: " + escape.Replace(e.Partner) +
-		"\nPlaced at: " + e.PlacedAt.UTC().Format(time.RFC3339Nano) + "\n<" + safeLink + "|View order>", true
+	order := escape.Replace(e.OrderID)
+	view := "<" + safeLink + "|View order>"
+	switch e.Kind {
+	case "comparator_added":
+		return "Comparator added to order " + order + ".\n" + view, true
+	case "fedex_possible":
+		if !trackingNumber.MatchString(e.TrackingNumber) {
+			return "", false
+		}
+		track := "<https://www.fedex.com/fedextrack/?trknbr=" + e.TrackingNumber + "|" + e.TrackingNumber + ">"
+		return "Possible match for order " + order + " · FedEx " + track +
+			"\nContext suggests this order, but the match is unconfirmed. Please verify before use.\n" + view, true
+	case "", "first_placement":
+		return "Order ID: " + order + "\nPartner: " + escape.Replace(e.Partner) +
+			"\nPlaced at: " + e.PlacedAt.UTC().Format(time.RFC3339Nano) + "\n" + view, true
+	default:
+		return "", false
+	}
 }
 
 func failure(category string, permanent, ambiguous bool) *core.SendError {

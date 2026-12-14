@@ -127,7 +127,8 @@ func pageQuery(projection string) (string, error) {
 		return "", ErrConfiguration
 	}
 	return `WITH projected AS (` + projection + `)
-SELECT id, environment, tenant, order_id, partner, placed_at, link, kind, traffic, origin, tenant_class
+SELECT id, environment, tenant, order_id, partner, placed_at, link, kind, traffic, origin, tenant_class,
+COALESCE(to_jsonb(projected)->'tracking_numbers', '[]'::jsonb)
 FROM projected
 WHERE placed_at >= $1 AND placed_at <= $2
 AND ($3::timestamptz IS NULL OR placed_at > $3 OR (placed_at = $3 AND id COLLATE "C" > $4 COLLATE "C"))
@@ -170,7 +171,7 @@ func (p *Postgres) Page(ctx context.Context, activation, upper time.Time, cursor
 		var e core.Event
 		var fields [10]pgtype.Text
 		var placed pgtype.Timestamptz
-		err = rows.Scan(&fields[0], &fields[1], &fields[2], &fields[3], &fields[4], &placed, &fields[5], &fields[6], &fields[7], &fields[8], &fields[9])
+		err = rows.Scan(&fields[0], &fields[1], &fields[2], &fields[3], &fields[4], &placed, &fields[5], &fields[6], &fields[7], &fields[8], &fields[9], &e.TrackingNumbers)
 		if err != nil || !fields[0].Valid || fields[0].String == "" || !fields[2].Valid || fields[2].String == "" || !fields[3].Valid || fields[3].String == "" || !placed.Valid || placed.InfinityModifier != pgtype.Finite || placed.Time.IsZero() {
 			return nil, ErrProjection
 		}

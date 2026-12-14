@@ -57,6 +57,26 @@ func (s *Store) Claim(now time.Time, lease time.Duration) (d core.Delivery, foun
 		} else if d.Status != "pending" {
 			return errors.New("invalid due status")
 		}
+		if d.Event.Kind != "first_placement" {
+			parent := d.Event
+			parent.Kind = "first_placement"
+			var placement core.Delivery
+			if err := get(tx.Bucket([]byte("deliveries")), s.policy.Key(parent), &placement); err != nil {
+				return err
+			}
+			if placement.Status == "pending" || placement.Status == "sending" {
+				d.Status = "pending"
+				d.Due = now.Add(time.Second)
+				return save(tx, d)
+			}
+			if placement.Status == "delivered" && !placement.Conflicted && placement.Receipt.Channel == s.policy.Channel {
+				d.Event.ThreadTS = placement.Receipt.Timestamp
+			} else if d.Event.Kind == "fedex_possible" {
+				d.Status = "conflict"
+				d.Conflicted = true
+				return save(tx, d)
+			}
+		}
 		var token [16]byte
 		if _, err := rand.Read(token[:]); err != nil {
 			return err

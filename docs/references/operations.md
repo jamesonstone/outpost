@@ -10,9 +10,10 @@ Supply a trusted SELECT in an operator-owned file with these columns:
 | `environment` | Explicit `production` evidence |
 | `tenant`, `order_id` | Authoritative ownership and logical placement identity |
 | `partner` | Must match the configured partner |
-| `placed_at` | Original acceptance occurrence, corroborated by committed placement evidence |
+| `placed_at` | UTC occurrence of the placement or accepted addition |
 | `link` | Approved HTTPS link requiring authentication; no credentials or sensitive query values |
-| `kind` | `first_placement` for the original acceptance |
+| `kind` | `first_placement` for acceptance or `comparator_added` for a later addition |
+| `tracking_numbers` | Optional text array of FedEx numbers linked to this placement |
 | `traffic` | Explicit `production` classification |
 | `origin` | `partner_api` from authoritative creation provenance |
 | `tenant_class` | Explicit `production`; tests and synthetic tenants must map to another value |
@@ -62,7 +63,7 @@ backoff with jitter and no attempt cap. Retry-After is honored across the pinned
 channel and persists across restart. Permanent failures remain inspectable and
 require explicit requeue using the original identity.
 
-Messages contain only order ID, partner, original placement time and approved
+Placement messages contain only order ID, partner, original placement time and approved
 link. Slack syntax is escaped and mentions and unfurls are suppressed. Credentials
 are read from `OUTPOST_POSTGRES_DSN` and, only for enabled dispatch,
 `OUTPOST_SLACK_TOKEN` at runtime. Never commit them or print source response bodies.
@@ -163,3 +164,56 @@ loopback liveness endpoint with a three-second timeout and does not open state.
 The service emits a structured `outpost_health` counts/ages heartbeat once per
 minute to stdout for external log-based monitoring; it includes no event IDs,
 payloads, tokens or source responses.
+
+## Order follow-ups
+
+Emit each accepted comparator addition with its own stable update ID and
+occurrence time. Require the same production and original placement evidence
+as for initial alerts. Omit removals, initial participants, names and specimen
+data. Outpost keys additions by update ID within the order. It waits for a
+pending placement and uses its Slack receipt for the thread. If the placement
+predates activation or lacks a usable receipt, the comparator alert stands
+alone with the order ID and link. A projection cannot inject parcel alerts.
+
+### Account webhook
+
+1. Use a dedicated [FedEx Advanced Integrated Visibility account subscription](https://developer.fedex.com/api/en-us/catalog/shipment-visibility-webhook/docs.html).
+   Select pickup and transit scans, scan history, party postal codes and
+   package identifiers. Use one account scope and receiving facility per
+   source ID. Confirm the audience can see tracking numbers and links.
+2. Configure a guarded Slack workspace and set `fedex_postal_code` to the
+   five-digit US receiving ZIP. Omission disables the route. Provide the
+   dedicated 26–100 character security token as `OUTPOST_FEDEX_TOKEN`.
+   Never use a portal password. The ZIP and query bind the ledger. Preserve
+   the old state and use a fresh path and approved future cutoff for changes.
+3. Route only HTTPS POST requests for `/fedex/inbound` through the approved
+   TLS proxy to the loopback listener. Keep health and metrics private.
+   Preserve the original bytes and `fdx-signature`. Disable body logging.
+   Outpost checks [FedEx HMAC-SHA256](https://developer.fedex.com/api/en-us/catalog/shipment-visibility-webhook/docs/introduction/business-rules-and-best-practices.html)
+   and limits the body to 1 MiB. An invalid signature returns 401. A storage
+   failure returns 503. Irrelevant signed notifications return 200.
+4. Verify with isolated fixtures before activation. Disabled dispatch still
+   queues eligible messages. Keep test projects and state separate. To roll
+   back, stop the subscription and restore the prior binary, query and ledger.
+
+A known distinct origin and a matching destination ZIP suggest inbound
+traffic. Same-ZIP shipments, missing pickup evidence, delivered scans and
+pickups outside the activation floor or older than seven days are ignored.
+ZIP filtering cannot distinguish facilities in the same ZIP. Use a dedicated
+feed. The ledger stores the tracking number, pickup time and normalized
+reference hashes. Raw contact and reference text are discarded.
+
+At the end of each full sweep, compare each parcel to eligible placements.
+A unique tracking number or trimmed, case-insensitive order ID reference
+takes priority. Conflicting numbers, multiple references and unresolved
+references suppress suggestions. With no reference or tracking match, require
+exactly one placement in the 24 hours up to and including pickup and no
+different tracking number on it. Only a delivered, conflict-free placement
+can receive a suggestion. Late commits can change the available evidence.
+
+A suggestion is a threaded, explicitly unconfirmed FedEx link. Verify it
+before use. Outpost never changes the order. Unmatched parcels can gain
+evidence during later sweeps. The observation expires after seven days.
+A committed suggestion consumes the parcel even if Slack needs a retry.
+The delivery ledger retains the alert and tracking number under its existing
+backup and retention policy. Treat state and inspection output as sensitive.
