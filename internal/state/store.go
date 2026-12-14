@@ -101,6 +101,11 @@ func (s *Store) BeginSweep(now time.Time) (scan core.Scan, err error) {
 			return err
 		}
 		if scan.Upper.IsZero() {
+			if s.policy.FedExPostalCode != "" && tx.Bucket(candidates) != nil {
+				if err := tx.DeleteBucket(candidates); err != nil {
+					return err
+				}
+			}
 			scan.Upper = now.UTC()
 			return put(b, "scan", scan)
 		}
@@ -125,6 +130,15 @@ func (s *Store) ApplyPage(events []core.Event, next core.Scan, now time.Time) er
 				continue
 			}
 			key := s.policy.Key(e)
+			if s.policy.FedExPostalCode != "" && e.Kind == "first_placement" {
+				b, err := tx.CreateBucketIfNotExists(candidates)
+				if err != nil {
+					return err
+				}
+				if err = put(b, key, e.TrackingNumbers); err != nil {
+					return err
+				}
+			}
 			var old core.Delivery
 			if err := get(b, key, &old); err != nil {
 				return err
@@ -149,6 +163,11 @@ func (s *Store) ApplyPage(events []core.Event, next core.Scan, now time.Time) er
 			}
 			d := core.Delivery{Key: key, Event: e, Hash: core.PayloadHash(e), Status: "pending", Due: now.UTC()}
 			if err := save(tx, d); err != nil {
+				return err
+			}
+		}
+		if s.policy.FedExPostalCode != "" && next.Upper.IsZero() && !next.LastCompleted.IsZero() {
+			if err := s.matchParcels(tx, now); err != nil {
 				return err
 			}
 		}

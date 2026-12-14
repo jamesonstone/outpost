@@ -2,6 +2,9 @@ package tests
 
 import (
 	"context"
+	"crypto/hmac"
+	"crypto/sha256"
+	"encoding/base64"
 	"encoding/json"
 	"net"
 	"net/http"
@@ -15,6 +18,7 @@ import (
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jamesonstone/outpost/internal/core"
+	"github.com/jamesonstone/outpost/internal/fedex"
 	"github.com/jamesonstone/outpost/internal/service"
 	"github.com/jamesonstone/outpost/internal/slack"
 	"github.com/jamesonstone/outpost/internal/source"
@@ -70,7 +74,7 @@ func TestSyntheticEndToEnd(t *testing.T) {
 	defer pg.Close()
 	activation := time.Date(2030, 1, 1, 0, 0, 0, 0, time.UTC)
 	now := activation.Add(time.Minute)
-	policy := core.Policy{Source: "synthetic-postgres", Channel: "CSYNTHETIC", Partner: "synthetic-partner", Activation: activation}
+	policy := core.Policy{FedExPostalCode: "12345", Source: "synthetic-postgres", Channel: "CSYNTHETIC", Partner: "synthetic-partner", Activation: activation}
 	path := filepath.Join(t.TempDir(), "state.db")
 	store, err := state.Open(path, policy)
 	if err != nil {
@@ -88,6 +92,7 @@ func TestSyntheticEndToEnd(t *testing.T) {
 			t.Error("unexpected synthetic request metadata")
 		}
 		var payload struct {
+			Thread      string `json:"thread_ts"`
 			Channel     string `json:"channel"`
 			Text        string `json:"text"`
 			Parse       string `json:"parse"`
@@ -102,7 +107,11 @@ func TestSyntheticEndToEnd(t *testing.T) {
 			t.Error("unexpected destination or formatting")
 		}
 		expected := "Order ID: synthetic-order-a\nPartner: synthetic-partner\nPlaced at: 2030-01-01T00:00:00Z\n<https://example.test/orders/synthetic-order-a|View order>"
-		if payload.Text != expected || strings.Contains(payload.Text, "synthetic-tenant") {
+		if payload.Thread != "" {
+			if payload.Thread != "123.456" || (!strings.HasPrefix(payload.Text, "Comparator added to order synthetic-order-a.") && !strings.Contains(payload.Text, "trknbr=123456789012")) {
+				t.Error("unexpected order follow-up")
+			}
+		} else if payload.Text != expected || strings.Contains(payload.Text, "synthetic-tenant") {
 			t.Error("payload violated approved minimal fields")
 		}
 		w.Header().Set("Content-Type", "application/json")
@@ -167,5 +176,47 @@ func TestSyntheticEndToEnd(t *testing.T) {
 	attempts, err := store.Attempts(key)
 	if err != nil || len(attempts) != 1 || attempts[0].Outcome != "delivered" {
 		t.Fatal("durable attempt evidence missing")
+	}
+
+	// Two additions share an occurrence time. Neither removal nor a replay
+	// should generate another alert. The pickup is outside the time-only window.
+	now = now.Add(48 * time.Hour)
+	_, err = db.Exec(ctx, "ALTER TABLE "+quoted+".outpost_test_events ADD COLUMN tracking_numbers text[] DEFAULT ARRAY['123456789012']")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, row := range []struct{ id, kind string }{{"add-a", "comparator_added"}, {"add-b", "comparator_added"}, {"remove", "comparator_removed"}} {
+		_, err = db.Exec(ctx, "INSERT INTO "+quoted+".outpost_test_events SELECT $1,environment,tenant,order_id,partner,$2,link,$3,traffic,origin,tenant_class,ARRAY[]::text[] FROM "+quoted+".outpost_test_events WHERE id='synthetic-a'", row.id, now, row.kind)
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	const secret = "synthetic-fedex-webhook-test-token"
+	handler := fedex.Handler(secret, policy.FedExPostalCode, func(p fedex.Parcel) error {
+		return store.ObserveParcel(p.TrackingNumber, p.ShippedAt, p.References, now)
+	})
+	body := `{"scanEvent":{"eventCode":"PU","eventCreateTime":"` + now.Format(time.RFC3339) + `"},
+ "trackResult":{"trackingInfo":{"currentTrackingInfo":{"trackingNumber":"123456789012"}},
+ "shipperInfo":{"contactAndAddress":{"address":{"countryCode":"US","postalCode":"54321"}}},
+ "recipientInfo":{"contactAndAddress":{"address":{"countryCode":"US","postalCode":"12345"}}}}}`
+	sig := hmac.New(sha256.New, []byte(secret))
+	sig.Write([]byte(body))
+	for range 2 {
+		req := httptest.NewRequest(http.MethodPost, "/fedex/inbound", strings.NewReader(body))
+		req.Header.Set("fdx-signature", base64.StdEncoding.EncodeToString(sig.Sum(nil)))
+		recorder := httptest.NewRecorder()
+		handler.ServeHTTP(recorder, req)
+		if recorder.Code != http.StatusOK {
+			t.Fatal("signed FedEx fixture rejected")
+		}
+		sweep()
+		for range 4 {
+			if _, err = engine.DispatchOne(ctx); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	if posts.Load() != 4 {
+		t.Fatalf("expected placement, two additions and one inferred match, got %d", posts.Load())
 	}
 }

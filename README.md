@@ -12,7 +12,7 @@
 [![Last commit](https://img.shields.io/github/last-commit/jamesonstone/outpost)](https://github.com/jamesonstone/outpost/commits) [![Open issues](https://img.shields.io/github/issues/jamesonstone/outpost)](https://github.com/jamesonstone/outpost/issues) [![Pull requests](https://img.shields.io/github/issues-pr/jamesonstone/outpost)](https://github.com/jamesonstone/outpost/pulls) [![CI](https://github.com/jamesonstone/outpost/actions/workflows/ci.yml/badge.svg)](https://github.com/jamesonstone/outpost/actions/workflows/ci.yml) [![Release](https://img.shields.io/github/v/release/jamesonstone/outpost)](https://github.com/jamesonstone/outpost/releases)
 <!-- END KIT-MANAGED README BADGES -->
 
-Outpost reads committed placement events from PostgreSQL, keeps delivery state in
+Outpost reads committed placement and comparator events from PostgreSQL, keeps delivery state in
 an embedded bbolt database, and posts alerts to Slack. It recovers after restarts
 and retries failed sends. Dispatch starts disabled.
 
@@ -71,6 +71,13 @@ curl http://127.0.0.1:8080/metrics
 To send alerts, provide `OUTPOST_SLACK_TOKEN`, invite its bot to the configured
 channel with `chat:write` permission, and restart with `dispatch_enabled: true`
 after the source, message, channel and activation cutoff have been approved.
+
+## Order follow-ups
+
+A projection can emit one `comparator_added` row per addition. Outpost replies
+to the placement when it has a receipt. For the optional FedEx account watcher,
+see [order follow-ups](docs/references/operations.md#order-follow-ups).
+Every shipment suggestion is unconfirmed and requires human verification.
 
 ## Inspect and back up
 
