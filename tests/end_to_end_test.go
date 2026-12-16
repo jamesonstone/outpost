@@ -26,6 +26,11 @@ import (
 )
 
 func TestSyntheticEndToEnd(t *testing.T) {
+	t.Run("webhook", func(t *testing.T) { syntheticEndToEnd(t, false) })
+	t.Run("email", func(t *testing.T) { syntheticEndToEnd(t, true) })
+}
+
+func syntheticEndToEnd(t *testing.T, email bool) {
 	dsn := os.Getenv("OUTPOST_TEST_DSN")
 	if dsn == "" {
 		t.Skip("OUTPOST_TEST_DSN unset; end-to-end integration not run")
@@ -64,7 +69,7 @@ func TestSyntheticEndToEnd(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err = db.Exec(ctx, string(fixture)); err != nil {
+	if _, err = db.Exec(ctx, strings.ReplaceAll(string(fixture), "2030-01-01", "2024-01-01")); err != nil {
 		t.Fatal("synthetic event fixture setup failed")
 	}
 	pg, err := source.New(ctx, dsn, "SELECT * FROM "+quoted+".outpost_test_events")
@@ -72,9 +77,13 @@ func TestSyntheticEndToEnd(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer pg.Close()
-	activation := time.Date(2030, 1, 1, 0, 0, 0, 0, time.UTC)
+	activation := time.Date(2024, 1, 1, 0, 0, 0, 0, time.UTC)
 	now := activation.Add(time.Minute)
 	policy := core.Policy{FedExPostalCode: "12345", Source: "synthetic-postgres", Channel: "CSYNTHETIC", Partner: "synthetic-partner", Activation: activation}
+	if email {
+		policy.FedExPostalCode = ""
+		policy.FedExEmail = true
+	}
 	path := filepath.Join(t.TempDir(), "state.db")
 	store, err := state.Open(path, policy)
 	if err != nil {
@@ -106,7 +115,10 @@ func TestSyntheticEndToEnd(t *testing.T) {
 		if payload.Channel != policy.Channel || payload.Parse != "none" || payload.LinkNames || payload.UnfurlLinks || payload.UnfurlMedia {
 			t.Error("unexpected destination or formatting")
 		}
-		expected := "Order ID: synthetic-order-a\nPartner: synthetic-partner\nPlaced at: 2030-01-01T00:00:00Z\n<https://example.test/orders/synthetic-order-a|View order>"
+		expected := "Order ID: synthetic-order-a\nPartner: synthetic-partner\nPlaced at: 2024-01-01T00:00:00Z\n<https://example.test/orders/synthetic-order-a|View order>"
+		if strings.Contains(payload.Text, "trknbr=") && (!strings.Contains(payload.Text, "unconfirmed") || strings.Contains(payload.Text, "private-fixture")) {
+			t.Error("unsafe parcel message")
+		}
 		if payload.Thread != "" {
 			if payload.Thread != "123.456" || (!strings.HasPrefix(payload.Text, "Comparator added to order synthetic-order-a.") && !strings.Contains(payload.Text, "trknbr=123456789012")) {
 				t.Error("unexpected order follow-up")
@@ -191,24 +203,42 @@ func TestSyntheticEndToEnd(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	const secret = "synthetic-fedex-webhook-test-token"
-	handler := fedex.Handler(secret, policy.FedExPostalCode, func(p fedex.Parcel) error {
-		return store.ObserveParcel(p.TrackingNumber, p.ShippedAt, p.References, now)
-	})
-	body := `{"scanEvent":{"eventCode":"PU","eventCreateTime":"` + now.Format(time.RFC3339) + `"},
+	var send func()
+	if email {
+		const key = "synthetic-local-trusted-mail-routing-key"
+		relay := httptest.NewServer(fedex.EmailHandler(key, func(p fedex.Parcel, received time.Time) error {
+			return store.ObserveEmail(p.TrackingNumber, p.ShippedAt, p.References, received, now)
+		}))
+		defer relay.Close()
+		send = func() {
+			const raw = "From: notify@fedex.com\r\nTo: private-fixture@example.org\r\nContent-Type: text/html\r\n\r\n" + `<a href="https://www.fedex.com/apps/fedextrack?trknbr=123456789012&amp;intcmp=notifType:1029">Track parcel</a>`
+			if err := fedex.DeliverEmail(relay.Listener.Addr().String(), key, now, strings.NewReader(raw)); err != nil {
+				t.Fatal(err)
+			}
+		}
+	} else {
+		const secret = "synthetic-fedex-webhook-test-token"
+		handler := fedex.Handler(secret, policy.FedExPostalCode, func(p fedex.Parcel) error {
+			return store.ObserveParcel(p.TrackingNumber, p.ShippedAt, p.References, now)
+		})
+		body := `{"scanEvent":{"eventCode":"PU","eventCreateTime":"` + now.Format(time.RFC3339) + `"},
  "trackResult":{"trackingInfo":{"currentTrackingInfo":{"trackingNumber":"123456789012"}},
  "shipperInfo":{"contactAndAddress":{"address":{"countryCode":"US","postalCode":"54321"}}},
  "recipientInfo":{"contactAndAddress":{"address":{"countryCode":"US","postalCode":"12345"}}}}}`
-	sig := hmac.New(sha256.New, []byte(secret))
-	sig.Write([]byte(body))
-	for range 2 {
-		req := httptest.NewRequest(http.MethodPost, "/fedex/inbound", strings.NewReader(body))
-		req.Header.Set("fdx-signature", base64.StdEncoding.EncodeToString(sig.Sum(nil)))
-		recorder := httptest.NewRecorder()
-		handler.ServeHTTP(recorder, req)
-		if recorder.Code != http.StatusOK {
-			t.Fatal("signed FedEx fixture rejected")
+		sig := hmac.New(sha256.New, []byte(secret))
+		sig.Write([]byte(body))
+		send = func() {
+			req := httptest.NewRequest(http.MethodPost, "/fedex/inbound", strings.NewReader(body))
+			req.Header.Set("fdx-signature", base64.StdEncoding.EncodeToString(sig.Sum(nil)))
+			recorder := httptest.NewRecorder()
+			handler.ServeHTTP(recorder, req)
+			if recorder.Code != http.StatusOK {
+				t.Fatal("signed FedEx fixture rejected")
+			}
 		}
+	}
+	for range 2 {
+		send()
 		sweep()
 		for range 4 {
 			if _, err = engine.DispatchOne(ctx); err != nil {

@@ -16,6 +16,7 @@ import (
 )
 
 type Config struct {
+	FedExEmail      bool      `json:"fedex_email,omitempty"`
 	FedExPostalCode string    `json:"fedex_postal_code,omitempty"`
 	AudiencePolicy  string    `json:"audience_policy"`
 	NewStatePolicy  string    `json:"new_state_policy"`
@@ -73,6 +74,9 @@ func Load(path string) (c Config, err error) {
 	if c.NewStatePolicy != "" && c.NewStatePolicy != "from_startup" {
 		return c, errors.New("invalid new-state policy")
 	}
+	if c.FedExEmail && (c.WorkspaceID == "" || c.FedExPostalCode != "") {
+		return c, errors.New("FedEx email requires a guarded audience and cannot share the account webhook")
+	}
 	if c.FedExPostalCode != "" && (!regexp.MustCompile(`^[0-9]{5}$`).MatchString(c.FedExPostalCode) || c.WorkspaceID == "") {
 		return c, errors.New("FedEx requires a US ZIP and guarded Slack audience")
 	}
@@ -85,7 +89,7 @@ func Load(path string) (c Config, err error) {
 func (c Config) Policy(query string) core.Policy {
 	// Bind the projection contract as well as the operator-assigned source identity.
 	h := sha256.Sum256([]byte(query))
-	return core.Policy{FedExPostalCode: c.FedExPostalCode, Source: fmt.Sprintf("%s:%x", c.SourceID, h), Channel: c.Channel, Partner: c.Partner, Activation: c.Activation, NewStatePolicy: c.NewStatePolicy}
+	return core.Policy{FedExEmail: c.FedExEmail, FedExPostalCode: c.FedExPostalCode, Source: fmt.Sprintf("%s:%x", c.SourceID, h), Channel: c.Channel, Partner: c.Partner, Activation: c.Activation, NewStatePolicy: c.NewStatePolicy}
 }
 
 func (c Config) validateAudience() error {

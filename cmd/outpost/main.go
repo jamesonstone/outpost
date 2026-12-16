@@ -14,6 +14,7 @@ import (
 
 	"github.com/jamesonstone/outpost/internal/config"
 	"github.com/jamesonstone/outpost/internal/core"
+	"github.com/jamesonstone/outpost/internal/fedex"
 	"github.com/jamesonstone/outpost/internal/service"
 	"github.com/jamesonstone/outpost/internal/slack"
 	"github.com/jamesonstone/outpost/internal/source"
@@ -29,7 +30,8 @@ func main() {
 func run() error {
 	flags := flag.NewFlagSet("outpost", flag.ContinueOnError)
 	path := flags.String("config", "outpost.json", "nonsecret configuration file")
-	command := flags.String("command", "run", "run, inspect, status, attempts, retry, backup, validate, healthcheck")
+	command := flags.String("command", "run", "run, inspect, status, attempts, retry, backup, validate, healthcheck, deliver-email")
+	receivedAt := flags.String("received-at", "", "original trusted receipt time (RFC3339) for deliver-email")
 	key := flags.String("key", "", "logical delivery key for attempts or retry")
 	backup := flags.String("backup", "", "new backup file path")
 	limit := flags.Int("limit", 100, "inspection limit (1-1000)")
@@ -39,6 +41,13 @@ func run() error {
 	c, err := config.Load(*path)
 	if err != nil {
 		return err
+	}
+	if *command == "deliver-email" {
+		received, err := time.Parse(time.RFC3339Nano, *receivedAt)
+		if err != nil || !c.FedExEmail {
+			return errors.New("deliver-email requires email intake and a valid receipt time")
+		}
+		return fedex.DeliverEmail(c.Listen, os.Getenv("OUTPOST_EMAIL_ROUTE_KEY"), received, os.Stdin)
 	}
 	if *command == "healthcheck" {
 		client := &http.Client{Timeout: 3 * time.Second}
@@ -67,6 +76,9 @@ func run() error {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 	if *command == "run" {
+		if c.FedExEmail && len(os.Getenv("OUTPOST_EMAIL_ROUTE_KEY")) < 32 {
+			return errors.New("email route key required (minimum 32 bytes)")
+		}
 		if c.DispatchEnabled && os.Getenv("OUTPOST_SLACK_TOKEN") == "" {
 			return errors.New("Slack token required for enabled dispatch")
 		}

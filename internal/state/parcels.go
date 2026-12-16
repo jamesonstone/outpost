@@ -3,6 +3,7 @@ package state
 import (
 	"crypto/sha256"
 	"encoding/json"
+	"regexp"
 	"slices"
 	"strings"
 	"time"
@@ -12,14 +13,30 @@ import (
 )
 
 var candidates = []byte("placement_candidates")
+var emailTrackingNumber = regexp.MustCompile(`^[0-9]{12,22}$`)
 var parcels = []byte("inbound_parcels")
 
 const parcelLifetime = 7 * 24 * time.Hour
 
 type parcel struct {
 	Pickup     time.Time
+	Received   time.Time
+	Conflicted bool
 	References [][32]byte
 	Matched    bool
+}
+
+func (s *Store) parcelsEnabled() bool {
+	return s.policy.FedExEmail || s.policy.FedExPostalCode != ""
+}
+
+// Webhook observations use pickup as their lifetime boundary. Email
+// observations expire from first receipt, even when later notices arrive.
+func (p parcel) observedAt() time.Time {
+	if !p.Received.IsZero() {
+		return p.Received
+	}
+	return p.Pickup
 }
 
 func digest(value string) [32]byte {
@@ -32,6 +49,23 @@ func (s *Store) ObserveParcel(number string, pickup time.Time, refs []string, no
 	if s.policy.FedExPostalCode == "" || pickup.Before(s.policy.Activation) || pickup.After(now) || now.Sub(pickup) > parcelLifetime {
 		return nil
 	}
+	return s.observe(number, pickup, refs, time.Time{})
+}
+
+// ObserveEmail accepts only verified inbound notices. A trusted receipt
+// bounds replay and retention but cannot establish a shipment time.
+func (s *Store) ObserveEmail(number string, pickup time.Time, refs []string, received, now time.Time) error {
+	if !s.policy.FedExEmail || !emailTrackingNumber.MatchString(number) || received.IsZero() ||
+		received.Before(s.policy.Activation) || received.After(now) || now.Sub(received) > parcelLifetime {
+		return nil
+	}
+	if !pickup.IsZero() && (pickup.After(received) || now.Sub(pickup) > parcelLifetime) {
+		return nil
+	}
+	return s.observe(number, pickup, refs, received)
+}
+
+func (s *Store) observe(number string, pickup time.Time, refs []string, received time.Time) error {
 	return s.db.Update(func(tx *bolt.Tx) error {
 		b, err := tx.CreateBucketIfNotExists(parcels)
 		if err != nil {
@@ -41,10 +75,19 @@ func (s *Store) ObserveParcel(number string, pickup time.Time, refs []string, no
 		if err = get(b, number, &p); err != nil {
 			return err
 		}
-		if p.Matched || len(p.References) >= 2 {
+		if p.Matched || p.Conflicted || len(p.References) >= 2 {
 			return nil
 		}
-		if p.Pickup.IsZero() || pickup.Before(p.Pickup) {
+		if !received.IsZero() {
+			if p.Received.IsZero() || received.Before(p.Received) {
+				p.Received = received.UTC()
+			}
+			if !pickup.IsZero() && !p.Pickup.IsZero() && !pickup.Equal(p.Pickup) {
+				p.Conflicted = true
+				return put(b, number, p)
+			}
+		}
+		if !pickup.IsZero() && (p.Pickup.IsZero() || pickup.Before(p.Pickup)) {
 			p.Pickup = pickup.UTC()
 		}
 		for _, v := range refs {
@@ -86,7 +129,7 @@ func (p parcel) match(number string, orders []candidate) *core.Delivery {
 			strong = d
 		}
 		age := p.Pickup.Sub(d.Event.PlacedAt)
-		if age >= 0 && age <= 24*time.Hour {
+		if !p.Pickup.IsZero() && age >= 0 && age <= 24*time.Hour {
 			if len(o.numbers) == 0 {
 				recent = d
 			}
@@ -131,11 +174,11 @@ func (s *Store) matchParcels(tx *bolt.Tx, now time.Time) error {
 		if err := json.Unmarshal(v, &p); err != nil {
 			return err
 		}
-		if now.Sub(p.Pickup) > parcelLifetime {
+		if now.Sub(p.observedAt()) > parcelLifetime {
 			expired = append(expired, string(k))
 			return nil
 		}
-		if p.Matched {
+		if p.Matched || p.Conflicted || (!p.Received.IsZero() && p.Received.Before(s.policy.Activation)) {
 			return nil
 		}
 		d := p.match(string(k), orders)
@@ -146,7 +189,10 @@ func (s *Store) matchParcels(tx *bolt.Tx, now time.Time) error {
 		event.Kind = "fedex_possible"
 		event.TrackingNumber = string(k)
 		event.ID = "fedex:" + string(k)
-		event.PlacedAt = p.Pickup
+		// A strong match without pickup retains the order placement time.
+		if !p.Pickup.IsZero() {
+			event.PlacedAt = p.Pickup
+		}
 		key := s.policy.Key(event)
 		if tx.Bucket([]byte("deliveries")).Get([]byte(key)) == nil {
 			if err := save(tx, core.Delivery{Key: key, Event: event, Hash: core.PayloadHash(event), Status: "pending", Due: now.UTC()}); err != nil {
@@ -169,7 +215,7 @@ func (s *Store) matchParcels(tx *bolt.Tx, now time.Time) error {
 		if err := get(b, key, &p); err != nil {
 			return err
 		}
-		if err := put(b, key, parcel{Pickup: p.Pickup, Matched: true}); err != nil {
+		if err := put(b, key, parcel{Pickup: p.Pickup, Received: p.Received, Matched: true}); err != nil {
 			return err
 		}
 	}

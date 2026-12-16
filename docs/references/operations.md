@@ -175,7 +175,60 @@ pending placement and uses its Slack receipt for the thread. If the placement
 predates activation or lacks a usable receipt, the comparator alert stands
 alone with the order ID and link. A projection cannot inject parcel alerts.
 
+### Trusted email route
+
+Email intake starts disabled. It covers only parcels for which a notice reaches
+the designated route. It needs no account subscription or public callback.
+
+1. Have the mail administrator confirm the original recipient and approve a
+   dedicated copy rule for one receiving facility. Route only inbound shipment
+   notices authenticated by the provider with DMARC alignment to fedex.com
+   or its subdomains. Verify direction and facility at the provider. Reject
+   human forwards, outbound notifications and unverified senders. Never rely
+   on headers provided by the sender. If these checks are unavailable, leave
+   the route off. Outpost needs no mailbox credentials.
+2. In an isolated environment configure a guarded Slack audience, set
+   `fedex_email` to true and omit `fedex_postal_code`. Use a private
+   loopback listener. Supply a dedicated random secret of at least 32 bytes
+   as `OUTPOST_EMAIL_ROUTE_KEY` to Outpost and the trusted delivery process.
+   Anyone with this key can submit observations. Keep it out of mail, command
+   arguments and logs. Give the delivery process only the nonsecret config
+   and route key. Never expose the internal listener through a proxy.
+3. Run the delivery command in the same network namespace as Outpost.
+   Pipe the original RFC 822 bytes to standard input. Use the provider's
+   original receipt timestamp in RFC 3339 format on every attempt.
+
+   ```sh
+   outpost -config outpost.json -command deliver-email -received-at "$ORIGINAL_RECEIVED_AT"
+   ```
+
+   The command signs the receipt time and message with HMAC-SHA256 and posts
+   to loopback at `/internal/fedex/email`. Exit zero acknowledges a committed
+   observation or an ignored message. Retry failures with bounded backoff.
+   Quarantine persistent failures privately. The limit is 1 MiB. Disable
+   message logging. Outpost retains the number, receipt time, optional pickup,
+   reference hashes and reconciliation state. It never follows email links.
+4. Compare authorized samples against provider delivery records and expected
+   tracking numbers in isolated state with a fake Slack endpoint. Check plain
+   text and HTML, ignored notices, duplicates and retries. Confirm actual
+   coverage before enabling the live route. Disabled dispatch still queues
+   alerts. Changing intake mode binds a new ledger policy. Preserve prior
+   state and use an approved activation cutoff and fresh path. To roll back,
+   stop routing and restore the prior config, binary and ledger.
+
+The parser accepts labeled tracking numbers and direct FedEx tracking links.
+Only explicit pickup times with a known zone support timing inference.
+Receipt time controls activation and seven-day expiry from first receipt.
+Message dates and delivery estimates cannot establish pickup. Without pickup,
+a unique matching order reference or tracking number is required. If the
+projection supplies empty tracking arrays, a tracking link alone cannot match.
+Conflicting pickup times suppress pending suggestions. Each tracking number
+can produce only one email suggestion per ledger, even after observation
+expiry. A recycled number can therefore suppress a later shipment.
+
 ### Account webhook
+
+This separate mode is mutually exclusive with email intake.
 
 1. Use a dedicated [FedEx Advanced Integrated Visibility account subscription](https://developer.fedex.com/api/en-us/catalog/shipment-visibility-webhook/docs.html).
    Select pickup and transit scans, scan history, party postal codes and
@@ -202,6 +255,8 @@ pickups outside the activation floor or older than seven days are ignored.
 ZIP filtering cannot distinguish facilities in the same ZIP. Use a dedicated
 feed. The ledger stores the tracking number, pickup time and normalized
 reference hashes. Raw contact and reference text are discarded.
+
+### Matching for either source
 
 At the end of each full sweep, compare each parcel to eligible placements.
 A unique tracking number or trimmed, case-insensitive order ID reference

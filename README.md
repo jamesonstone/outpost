@@ -18,7 +18,7 @@ and retries failed sends. Dispatch starts disabled.
 
 ## Install
 
-Requires Go 1.23 or later, Git, and Make.
+Requires Go 1.26.12 or later, Git, and Make.
 
 ```sh
 git clone https://github.com/jamesonstone/outpost.git
@@ -75,8 +75,9 @@ after the source, message, channel and activation cutoff have been approved.
 ## Order follow-ups
 
 A projection can emit one `comparator_added` row per addition. Outpost replies
-to the placement when it has a receipt. For the optional FedEx account watcher,
-see [order follow-ups](docs/references/operations.md#order-follow-ups).
+to the placement when it has a receipt. To discover inbound parcels from
+existing carrier notices, use the optional [trusted email route](docs/references/operations.md#trusted-email-route).
+It requires no paid subscription or public callback.
 Every shipment suggestion is unconfirmed and requires human verification.
 
 ## Inspect and back up
