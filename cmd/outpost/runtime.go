@@ -18,6 +18,11 @@ import (
 
 func serve(ctx context.Context, e *service.Engine, c config.Config) error {
 	mux := http.NewServeMux()
+	if c.FedExEmail {
+		mux.Handle(fedex.EmailPath, fedex.EmailHandler(os.Getenv("OUTPOST_EMAIL_ROUTE_KEY"), func(p fedex.Parcel, received time.Time) error {
+			return e.Store.ObserveEmail(p.TrackingNumber, p.ShippedAt, p.References, received, time.Now().UTC())
+		}))
+	}
 	if c.FedExPostalCode != "" {
 		secret := os.Getenv("OUTPOST_FEDEX_TOKEN")
 		if len(secret) < 26 || len(secret) > 100 {

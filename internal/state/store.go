@@ -101,7 +101,7 @@ func (s *Store) BeginSweep(now time.Time) (scan core.Scan, err error) {
 			return err
 		}
 		if scan.Upper.IsZero() {
-			if s.policy.FedExPostalCode != "" && tx.Bucket(candidates) != nil {
+			if s.parcelsEnabled() && tx.Bucket(candidates) != nil {
 				if err := tx.DeleteBucket(candidates); err != nil {
 					return err
 				}
@@ -130,7 +130,7 @@ func (s *Store) ApplyPage(events []core.Event, next core.Scan, now time.Time) er
 				continue
 			}
 			key := s.policy.Key(e)
-			if s.policy.FedExPostalCode != "" && e.Kind == "first_placement" {
+			if s.parcelsEnabled() && e.Kind == "first_placement" {
 				b, err := tx.CreateBucketIfNotExists(candidates)
 				if err != nil {
 					return err
@@ -166,7 +166,7 @@ func (s *Store) ApplyPage(events []core.Event, next core.Scan, now time.Time) er
 				return err
 			}
 		}
-		if s.policy.FedExPostalCode != "" && next.Upper.IsZero() && !next.LastCompleted.IsZero() {
+		if s.parcelsEnabled() && next.Upper.IsZero() && !next.LastCompleted.IsZero() {
 			if err := s.matchParcels(tx, now); err != nil {
 				return err
 			}

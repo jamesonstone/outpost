@@ -30,6 +30,7 @@ type Event struct {
 }
 
 type Policy struct {
+	FedExEmail      bool      `json:"fedex_email,omitempty"`
 	FedExPostalCode string    `json:"fedex_postal_code,omitempty"`
 	Source          string    `json:"source"`
 	Channel         string    `json:"channel"`
@@ -125,6 +126,11 @@ func (p Policy) Key(e Event) string {
 		parts = append(parts, e.ID)
 	}
 	if e.Kind == "fedex_possible" {
+		// A later email can arrive after the observation expires. Do not
+		// post the same parcel again under a different inferred order.
+		if p.FedExEmail {
+			parts = []string{p.Source, e.Kind, p.Channel}
+		}
 		parts = append(parts, e.TrackingNumber)
 	}
 	b, _ := json.Marshal(parts)
