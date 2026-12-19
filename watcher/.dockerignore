@@ -1,0 +1,8 @@
+*
+!package.json
+!package-lock.json
+!dashboard.mjs
+!login.mjs
+!main.mjs
+!pickup.mjs
+!relay.mjs

@@ -18,6 +18,13 @@ import (
 
 func serve(ctx context.Context, e *service.Engine, c config.Config) error {
 	mux := http.NewServeMux()
+	if c.FedExDashboard {
+		key := os.Getenv("OUTPOST_DASHBOARD_KEY")
+		if len(key) < 32 {
+			return errors.New("dashboard key required (minimum 32 bytes)")
+		}
+		mux.Handle(fedex.DashboardPath, fedex.DashboardHandler(key, e.Store.ReplaceDashboard))
+	}
 	if c.FedExPostalCode != "" {
 		secret := os.Getenv("OUTPOST_FEDEX_TOKEN")
 		if len(secret) < 26 || len(secret) > 100 {

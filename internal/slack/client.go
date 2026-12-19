@@ -154,12 +154,16 @@ func render(e core.Event) (string, bool) {
 	case "comparator_added":
 		return "Comparator added to order " + order + ".\n" + view, true
 	case "fedex_possible":
-		if !trackingNumber.MatchString(e.TrackingNumber) {
+		if e.ThreadTS == "" || !trackingNumber.MatchString(e.TrackingNumber) {
 			return "", false
 		}
 		track := "<https://www.fedex.com/fedextrack/?trknbr=" + e.TrackingNumber + "|" + e.TrackingNumber + ">"
+		note := "Context suggests this order, but the match is unconfirmed."
+		if e.TimingInferred {
+			note = "This unconfirmed match was inferred from timing. This was the only eligible order placed in the 24 hours before FedEx pickup."
+		}
 		return "Possible match for order " + order + " · FedEx " + track +
-			"\nContext suggests this order, but the match is unconfirmed. Please verify before use.\n" + view, true
+			"\n" + note + " Please verify before use.\n" + view, true
 	case "", "first_placement":
 		return "Order ID: " + order + "\nPartner: " + escape.Replace(e.Partner) +
 			"\nPlaced at: " + e.PlacedAt.UTC().Format(time.RFC3339Nano) + "\n" + view, true

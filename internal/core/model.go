@@ -12,7 +12,15 @@ import (
 	"time"
 )
 
+// DashboardParcel carries only the shipment evidence needed for reconciliation.
+type DashboardParcel struct {
+	TrackingNumber string    `json:"tracking_number"`
+	Pickup         time.Time `json:"pickup"`
+	References     []string  `json:"references"`
+}
+
 type Event struct {
+	TimingInferred  bool      `json:"timing_inferred,omitempty"`
 	TrackingNumbers []string  `json:"-"` // Mutable source evidence, never part of the placement payload.
 	TrackingNumber  string    `json:"tracking_number,omitempty"`
 	ThreadTS        string    `json:"-"`
@@ -30,6 +38,7 @@ type Event struct {
 }
 
 type Policy struct {
+	FedExDashboard  bool      `json:"fedex_dashboard,omitempty"`
 	FedExPostalCode string    `json:"fedex_postal_code,omitempty"`
 	Source          string    `json:"source"`
 	Channel         string    `json:"channel"`
@@ -125,6 +134,10 @@ func (p Policy) Key(e Event) string {
 		parts = append(parts, e.ID)
 	}
 	if e.Kind == "fedex_possible" {
+		// Later dashboard snapshots must never reassign the same parcel.
+		if p.FedExDashboard {
+			parts = []string{p.Source, e.Kind, p.Channel}
+		}
 		parts = append(parts, e.TrackingNumber)
 	}
 	b, _ := json.Marshal(parts)

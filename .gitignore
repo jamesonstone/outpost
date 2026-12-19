@@ -47,3 +47,5 @@ outpost.json
 
 tmp/
 !examples/outpost.json
+
+watcher/node_modules/

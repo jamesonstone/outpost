@@ -57,6 +57,23 @@ func (s *Store) Claim(now time.Time, lease time.Duration) (d core.Delivery, foun
 		} else if d.Status != "pending" {
 			return errors.New("invalid due status")
 		}
+		if s.policy.FedExDashboard && d.Event.Kind == "fedex_possible" {
+			ready, removed, err := dashboardReady(tx, d, now)
+			if err != nil {
+				return err
+			}
+			if !ready {
+				d.Token = ""
+				d.Lease = time.Time{}
+				d.Status = "pending"
+				d.Due = now.Add(time.Minute)
+				if removed {
+					d.Status = "conflict"
+					d.Conflicted = true
+				}
+				return save(tx, d)
+			}
+		}
 		if d.Event.Kind != "first_placement" {
 			parent := d.Event
 			parent.Kind = "first_placement"
@@ -69,7 +86,7 @@ func (s *Store) Claim(now time.Time, lease time.Duration) (d core.Delivery, foun
 				d.Due = now.Add(time.Second)
 				return save(tx, d)
 			}
-			if placement.Status == "delivered" && !placement.Conflicted && placement.Receipt.Channel == s.policy.Channel {
+			if placement.Status == "delivered" && !placement.Conflicted && placement.Receipt.Channel == s.policy.Channel && placement.Receipt.Timestamp != "" {
 				d.Event.ThreadTS = placement.Receipt.Timestamp
 			} else if d.Event.Kind == "fedex_possible" {
 				d.Status = "conflict"

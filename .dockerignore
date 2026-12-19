@@ -5,3 +5,5 @@
 tmp
 *.db
 *.db.*
+
+watcher/node_modules
