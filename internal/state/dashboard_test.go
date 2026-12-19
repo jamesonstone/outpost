@@ -159,3 +159,58 @@ func TestDashboardRefresh(t *testing.T) {
 		})
 	}
 }
+
+func TestDashboardHourlyLimitSurvivesRestart(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "ledger")
+	p := policy()
+	p.FedExDashboard = true
+	open := func() *Store {
+		s, err := Open(path, p)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return s
+	}
+	s := open()
+	check := func(at time.Time, want time.Duration) {
+		t.Helper()
+		got, err := s.ReserveDashboardScan(at)
+		if err != nil || got != want {
+			t.Fatalf("wait %v, want %v, err %v", got, want, err)
+		}
+	}
+	check(epoch, 0)
+	check(epoch, time.Hour)
+	// Even an attempt that died before delivering a snapshot counts.
+	if err := s.Close(); err != nil {
+		t.Fatal(err)
+	}
+	s = open()
+	defer s.Close()
+	check(epoch.Add(59*time.Minute), time.Minute)
+	check(epoch.Add(time.Hour-time.Nanosecond), time.Nanosecond)
+	check(epoch.Add(time.Hour), 0)
+	check(epoch.Add(4*time.Hour), 0)
+	check(epoch.Add(4*time.Hour), time.Hour)
+}
+
+func TestDashboardFailedCycleStopsPriorDelivery(t *testing.T) {
+	s := dashboardStore(t)
+	now := epoch.Add(time.Hour)
+	if delay, err := s.ReserveDashboardScan(now); delay != 0 || err != nil {
+		t.Fatal(delay, err)
+	}
+	if err := s.ReplaceDashboard([]core.DashboardParcel{{TrackingNumber: dashboardTracking, Pickup: now}}, now.Add(time.Minute)); err != nil {
+		t.Fatal(err)
+	}
+	dashboardSweep(t, s, now.Add(55*time.Minute), event())
+	if deliveries, err := s.List(10); err != nil || len(deliveries) != 2 {
+		t.Fatal("expected valid evidence through the hour")
+	}
+	if delay, err := s.ReserveDashboardScan(now.Add(time.Hour)); delay != 0 || err != nil {
+		t.Fatal(delay, err)
+	}
+	if _, ok, err := s.Claim(now.Add(time.Hour), time.Minute); ok || err != nil {
+		t.Fatal("prior cycle still active")
+	}
+}

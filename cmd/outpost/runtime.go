@@ -23,7 +23,7 @@ func serve(ctx context.Context, e *service.Engine, c config.Config) error {
 		if len(key) < 32 {
 			return errors.New("dashboard key required (minimum 32 bytes)")
 		}
-		mux.Handle(fedex.DashboardPath, fedex.DashboardHandler(key, e.Store.ReplaceDashboard))
+		mux.Handle(fedex.DashboardPath, fedex.DashboardHandler(key, e.Store.ReplaceDashboard, e.Store.ReserveDashboardScan))
 	}
 	if c.FedExPostalCode != "" {
 		secret := os.Getenv("OUTPOST_FEDEX_TOKEN")

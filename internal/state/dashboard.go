@@ -10,9 +10,28 @@ import (
 	bolt "go.etcd.io/bbolt"
 )
 
-const dashboardLifetime = 15 * time.Minute
+const dashboardLifetime = time.Hour
 
 var dashboardNumber = regexp.MustCompile(`^[0-9]{12,22}$`)
+
+// ReserveDashboardScan charges the attempt before contacting FedEx. A failed
+// scan, a second watcher or a process restart cannot bypass the hourly limit.
+func (s *Store) ReserveDashboardScan(now time.Time) (time.Duration, error) {
+	var wait time.Duration
+	err := s.db.Update(func(tx *bolt.Tx) error {
+		meta := tx.Bucket([]byte("meta"))
+		var next time.Time
+		if err := get(meta, "dashboard_next_scan", &next); err != nil {
+			return err
+		}
+		if now.Before(next) {
+			wait = next.Sub(now)
+			return nil
+		}
+		return put(meta, "dashboard_next_scan", now.UTC().Add(dashboardLifetime))
+	})
+	return wait, err
+}
 
 // ReplaceDashboard accepts one complete inbound snapshot. Removing absent
 // parcels and recording the capture time are atomic, including empty views.
@@ -28,6 +47,10 @@ func (s *Store) ReplaceDashboard(rows []core.DashboardParcel, now time.Time) err
 		}
 		if !now.After(last) {
 			return nil
+		}
+		previousFresh, err := dashboardFresh(tx, now)
+		if err != nil {
+			return err
 		}
 		b, err := tx.CreateBucketIfNotExists(parcels)
 		if err != nil {
@@ -52,7 +75,7 @@ func (s *Store) ReplaceDashboard(rows []core.DashboardParcel, now time.Time) err
 			}
 			// Polling can coincide with dispatch. Identical evidence keeps
 			// the previous complete sweep's approval until the next sweep.
-			if old.Matched && now.Sub(last) < dashboardLifetime && old.Pickup.Equal(p.Pickup) && slices.Equal(old.References, p.References) {
+			if old.Matched && previousFresh && old.Pickup.Equal(p.Pickup) && slices.Equal(old.References, p.References) {
 				continue
 			}
 			if err := put(b, number, p); err != nil {
@@ -81,6 +104,15 @@ func dashboardFresh(tx *bolt.Tx, now time.Time) (bool, error) {
 	var at time.Time
 	if err := get(tx.Bucket([]byte("meta")), "dashboard_at", &at); err != nil {
 		return false, err
+	}
+	// Invalidate the prior result at the start of the next cycle even
+	// when the previous API call finished several minutes after its start.
+	var next time.Time
+	if err := get(tx.Bucket([]byte("meta")), "dashboard_next_scan", &next); err != nil {
+		return false, err
+	}
+	if !next.IsZero() && (!now.Before(next) || at.Before(next.Add(-dashboardLifetime).Truncate(time.Millisecond))) {
+		return false, nil
 	}
 	return !at.IsZero() && !now.Before(at) && now.Sub(at) < dashboardLifetime, nil
 }

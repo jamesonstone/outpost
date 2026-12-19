@@ -178,7 +178,10 @@ alone with the order ID and link. A projection cannot inject parcel alerts.
 ### Advanced Tracking watcher
 
 This optional process reads the US English [Advanced Tracking dashboard](https://www.fedex.com/en-us/tracking/advanced.html).
-It uses the inbound filter, shipment details and travel history. It makes no
+It discovers moving shipments with the inbound filter. It uses the
+[Basic Integrated Visibility API](https://developer.fedex.com/api/en-us/catalog/track/docs.html)
+for status and detailed scans. No paid subscription is required for this
+workflow. It makes no
 shipment, subscription, notification or account changes. Confirm FedEx
 authorization for automated reads and internal alerts before use. Review
 [sections 2 and 25 of the US terms](https://www.fedex.com/en-us/terms-of-use.html).
@@ -195,7 +198,10 @@ dispatch. The watcher cannot discover parcels that the dashboard omits.
 2. Run Outpost and the watcher in the same trusted network namespace.
    Bind Outpost to IPv4 loopback. Give both processes a dedicated random
    `OUTPOST_DASHBOARD_KEY` of at least 32 bytes through a secret manager.
-   Give only the watcher `OUTPOST_FEDEX_USER` and `OUTPOST_FEDEX_PASSWORD`.
+   Give only the watcher `OUTPOST_FEDEX_USER` and `OUTPOST_FEDEX_PASSWORD`
+   for the browser. Supply separate approved production Basic Track
+   credentials as `OUTPOST_FEDEX_CLIENT_ID` and `OUTPOST_FEDEX_CLIENT_SECRET`.
+   Missing credentials stop startup. Never reuse the dashboard login for OAuth.
    Keep database and Slack credentials out of the watcher. Never expose the
    internal listener publicly. Disable body logging and browser tracing.
 3. Set `OUTPOST_DASHBOARD_PORT` on the watcher if the listener uses a port
@@ -203,12 +209,12 @@ dispatch. The watcher cannot discover parcels that the dashboard omits.
    `/internal/fedex/dashboard` over loopback. Keep both clocks synchronized.
    Only tracking numbers, references and pickup timestamps cross the relay
    along with the capture time. Outpost hashes the reference values.
-4. Set `OUTPOST_PICKUP_ZONES` to a private JSON object mapping verified,
-   uppercase scan locations to IANA zones, for example
-   `{"EXAMPLE, NY":"America/New_York"}`. Verify the displayed time basis
-   for each site first. Without a mapping or explicit offset, a pickup cannot
-   support a timing match. Ambiguous local times also fail this check. Label
-   creation, observation time and delivery estimates never establish pickup.
+4. Verify that the API returns the same tracking number, active status and
+   detailed scan history. Only an actual pickup event (`PU`) with a known
+   UTC offset supports timing. Label creation, dashboard times and delivery
+   estimates cannot establish pickup. A missing pickup still permits a unique
+   tracking or order reference match. Contradictory pickups, future scans,
+   terminal events and pickup dates older than seven days suppress suggestions.
 5. Build the watcher with `docker build -t outpost-watcher watcher`. For local
    use, install Node.js 22 or later and run these commands from `watcher/`.
    Inject the secrets only when starting the watcher.
@@ -219,11 +225,23 @@ dispatch. The watcher cannot discover parcels that the dashboard omits.
    npm start
    ```
 
-   The default is a single scan. To poll within one session, explicitly set
-   `OUTPOST_DASHBOARD_INTERVAL_SECONDS` to 60–600. Each interval starts after
-   the preceding scan completes. The watcher stops on authentication failure,
-   challenge, session expiry, layout mismatch or relay failure. Investigate
-   before restarting. Do not loop failed logins. No cookies are saved for reuse.
+   Start one long-running watcher per account. It scans immediately if
+   eligible and then once per hour. Outpost reserves each attempt in the
+   ledger before the browser contacts FedEx. Failed attempts count. Restarts
+   and watchers sharing the same ledger wait for the remaining interval.
+   A new ledger has no prior reservation. Avoid overlapping deployments
+   and wait an hour after the last scan when replacing a ledger.
+
+   The watcher closes the page between scans and reuses the session in
+   memory. It deduplicates active numbers and skips OAuth and tracking calls
+   on empty cycles. Otherwise it requests one token and sends one detailed
+   lookup per batch of at most 30 numbers. No immediate retries occur.
+   A failed batch discards the cycle. Check logs for incomplete cycles.
+   The watcher tries again next hour. A browser sign-in challenge or failure
+   to reserve the next scan stops the watcher. Investigate before restarting.
+   The hourly limit is fixed. Remove any previous
+   `OUTPOST_DASHBOARD_INTERVAL_SECONDS` setting. Order sweeps and Slack
+   retries do not contact FedEx.
 6. Verify a complete scan with isolated state and dispatch off. Compare active
    counts and pickup evidence with the approved account. Monitor the watcher
    exit status separately from Outpost health. Dispatch off still queues
@@ -231,12 +249,13 @@ dispatch. The watcher cannot discover parcels that the dashboard omits.
    stop the watcher and restore the previous config, binary and ledger.
 
 The dashboard needs the tracking number, status and reference columns visible.
-The watcher accepts moving inbound shipments only. It requires a matching
-tracking ID in each detail view. A missing row, truncated grid, changed row
-set or more than 500 rows prevents submission. An explicit empty inbound
+The watcher requires complete coverage of the filtered grid and a unique
+API result for every requested number. A missing row, conflicting duplicate,
+changed count or more than 500 rows prevents submission. An explicit empty inbound
 view clears prior observations. Snapshots over five minutes old are rejected.
-At 15 minutes without a fresh snapshot, dashboard dispatch pauses. A removed
-parcel cannot be claimed. One tracking number can generate at most one logical
+An accepted snapshot is valid only until the next hourly scan is due.
+A failed refresh cannot extend its life. Pending replies wait for fresh
+evidence and a complete order sweep. A removed parcel cannot be claimed. One tracking number can generate at most one logical
 suggestion per ledger, even if a later order becomes a candidate. Recycled
 numbers can therefore be suppressed.
 

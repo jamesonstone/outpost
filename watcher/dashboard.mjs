@@ -1,8 +1,6 @@
-import { pickupTime } from './pickup.mjs';
-
 export const dashboardURL = 'https://www.fedex.com/fedextracking/';
 const moving = new Set(['on the way', 'in transit', 'out for delivery', 'picked up', 'we have your package']);
-const gridRows = '[role="row"][row-index]';
+const inactive = new Set(['delivered', 'label created', 'cancelled', 'canceled', 'returned to shipper']);
 
 function check(ok) {
   if (!ok) throw new Error('Dashboard evidence incomplete');
@@ -14,66 +12,60 @@ function reading(text) {
   return { count: Number(match[1]), active: match[3] === 'active' };
 }
 
+// The grid virtualizes larger lists. Read consecutive row indices, scroll
+// only within the grid and reject gaps or changes in overlapping windows.
 async function rows(page, count) {
-  const grid = page.locator(gridRows).filter({ has: page.locator('[col-id=trkNbr] a') });
+  const grid = page.locator('[role=row][row-index]').filter({ has: page.locator('[col-id=trkNbr] a') });
   if (!count) {
     await page.getByText('No tracking results found', { exact: true }).waitFor();
-  } else {
-    await grid.nth(count - 1).waitFor();
+    check(await grid.count() === 0);
+    return [];
   }
-  // Reject truncated, virtualized and partially loaded views. Never send a
-  // partial list as a replacement for a complete snapshot.
-  const data = await grid.evaluateAll(items => items.map(row => {
-    const cell = col => row.querySelector('[col-id=' + col + ']')?.innerText.trim();
-    return { number: cell('trkNbr'), status: cell('status'), reference: cell('ref') };
-  }));
-  check(data.length === count && new Set(data.map(r => r.number)).size === count);
-  for (const row of data) {
-    check(/^\d{12,22}$/.test(row.number) && row.status && typeof row.reference === 'string');
+  await grid.first().waitFor();
+  const collected = [];
+  while (collected.length < count) {
+    const next = collected.length;
+    const target = page.locator('[role=row][row-index="' + next + '"] [col-id=trkNbr] a');
+    await target.waitFor({ state: 'attached' });
+    const window = await grid.evaluateAll(items => items.map(row => {
+      const cell = col => row.querySelector('[col-id=' + col + ']')?.innerText.trim();
+      return { index: Number(row.getAttribute('row-index')), number: cell('trkNbr'),
+        status: cell('status'), reference: cell('ref') };
+    }));
+    for (const row of window.sort((a, b) => a.index - b.index)) {
+      check(row.index >= 0 && row.index <= collected.length && row.index < count);
+      check(/^\d{12,22}$/.test(row.number) && row.status && typeof row.reference === 'string');
+      if (row.index === collected.length) collected.push(row);
+      else check(JSON.stringify(row) === JSON.stringify(collected[row.index]));
+    }
+    check(collected.length > next);
+    if (collected.length < count) {
+      const last = collected.length - 1;
+      await page.locator('[role=row][row-index="' + last + '"] [col-id=trkNbr] a')
+        .evaluate(link => link.scrollIntoView({ block: 'start' }));
+    }
   }
-  return data;
+  return collected;
 }
 
-async function history(page, number) {
-  await page.locator(gridRows + ' [col-id=trkNbr] a').filter({ hasText: new RegExp('^\\s*' + number + '\\s*$') }).click();
-  const dialog = page.getByRole('dialog');
-  const id = dialog.locator('#shipmentIdentifier');
-  check((await id.innerText()).trim() === number);
-  await dialog.getByRole('heading', { name: 'Travel history', exact: true }).waitFor();
-  const events = dialog.locator('.travel-history__scan-event');
-  await events.first().waitFor();
-  const scans = await events.evaluateAll(items => items.map(item => {
-    const [time, status, location] = Array.from(item.children, el => el.innerText.trim());
-    return { date: item.closest('tr')?.children[0]?.innerText.trim(), time, status, location };
-  }));
-  check(scans.every(s => s.date && s.time && s.status));
-  await dialog.getByRole('button', { name: 'Close', exact: true }).click();
-  await dialog.waitFor({ state: 'hidden' });
-  return scans;
-}
-
-export async function observe(page, zones) {
+export async function observe(page) {
   const tile = page.locator('[id=dashboardTile]').filter({ hasText: /INBOUND/i });
   await tile.waitFor();
   if (!reading(await tile.innerText()).active) await tile.click();
   await tile.filter({ hasText: /\bactive\s*$/ }).waitFor();
   await page.getByRole('button', { name: 'Inbound', exact: true }).waitFor();
   const { count } = reading(await tile.innerText());
-  const initial = await rows(page, count);
-  const parcels = [];
-  for (const row of initial) {
-    if (!moving.has(row.status.toLowerCase())) continue;
-    const scans = await history(page, row.number);
-    if (scans.some(s => /^(delivered|returned to shipper|cancelled|canceled)\b/i.test(s.status))) continue;
+  const unique = new Map();
+  for (const row of await rows(page, count)) {
+    const status = row.status.toLowerCase();
+    check(moving.has(status) || inactive.has(status));
     const ref = row.reference.replace(/^Reference(?:\s*:\s*|\s+|$)/i, '').trim();
-    parcels.push({
-      tracking_number: row.number,
-      references: ref ? [ref] : [],
-      pickup: pickupTime(scans, zones)
-    });
+    const prior = unique.get(row.number);
+    check(!prior || (prior.status === status && prior.ref === ref));
+    unique.set(row.number, { status, ref });
   }
   const end = reading(await tile.innerText());
   check(end.active && end.count === count);
-  check(JSON.stringify(await rows(page, count)) === JSON.stringify(initial));
-  return parcels;
+  return Array.from(unique, ([tracking_number, { status, ref }]) =>
+    moving.has(status) ? { tracking_number, references: ref ? [ref] : [] } : null).filter(Boolean);
 }

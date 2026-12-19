@@ -226,7 +226,7 @@ func syntheticEndToEnd(t *testing.T, dashboard bool) {
 	}
 	var send func()
 	if dashboard {
-		srv := httptest.NewServer(fedex.DashboardHandler("synthetic-dashboard-integration-key", store.ReplaceDashboard))
+		srv := httptest.NewServer(fedex.DashboardHandler("synthetic-dashboard-integration-key", store.ReplaceDashboard, store.ReserveDashboardScan))
 		defer srv.Close()
 		_, port, err := net.SplitHostPort(srv.Listener.Addr().String())
 		if err != nil {
@@ -261,6 +261,9 @@ func syntheticEndToEnd(t *testing.T, dashboard bool) {
 	}
 	for range 2 {
 		send()
+		if dashboard {
+			now = time.Now().UTC()
+		}
 		sweep()
 		for range 4 {
 			if _, err = engine.DispatchOne(ctx); err != nil {

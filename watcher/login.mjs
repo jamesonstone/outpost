@@ -5,7 +5,9 @@ export async function signIn(page, user, password) {
   await page.goto(origin + '/secure-login/en-us/#/login-credentials?redirectUrl=' + dashboardURL,
     { waitUntil: 'domcontentloaded' });
   const login = page.getByRole('textbox', { name: 'User ID', exact: true });
-  await login.waitFor();
+  // A valid in-memory session can redirect straight to the dashboard.
+  await login.or(page.locator('[id=dashboardTile]').filter({ hasText: /INBOUND/i })).first().waitFor();
+  if (page.url().startsWith(dashboardURL)) return;
   const reject = page.getByRole('button', { name: 'REJECT OPTIONAL COOKIES' });
   if (await reject.isVisible()) await reject.click();
   const checkLogin = () => {

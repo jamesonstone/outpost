@@ -76,7 +76,8 @@ after the source, message, channel and activation cutoff have been approved.
 
 A projection can emit one `comparator_added` row per addition. Outpost replies
 to the placement when it has a receipt. The optional [Advanced Tracking watcher](docs/references/operations.md#advanced-tracking-watcher)
-reads inbound FedEx shipments. It sends tracking links only as replies to
+checks inbound FedEx shipments once per hour. It batches active tracking
+numbers through the Basic Track API. It sends tracking links only as replies to
 the original order alert and labels timing-only suggestions explicitly.
 Every shipment suggestion is unconfirmed and requires human verification.
 

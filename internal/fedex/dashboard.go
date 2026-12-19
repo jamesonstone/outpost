@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"io"
 	"net/http"
+	"strconv"
 	"strings"
 	"time"
 
@@ -23,14 +24,14 @@ type snapshot struct {
 
 // DashboardHandler authenticates a complete snapshot from the local watcher.
 // An explicit empty list clears the snapshot. Never acknowledge a partial write.
-func DashboardHandler(key string, replace func([]core.DashboardParcel, time.Time) error) http.Handler {
+func DashboardHandler(key string, replace func([]core.DashboardParcel, time.Time) error, reserve func(time.Time) (time.Duration, error)) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodPost {
 			w.Header().Set("Allow", http.MethodPost)
 			w.WriteHeader(http.StatusMethodNotAllowed)
 			return
 		}
-		if len(key) < 32 || replace == nil {
+		if len(key) < 32 || replace == nil || reserve == nil {
 			w.WriteHeader(http.StatusServiceUnavailable)
 			return
 		}
@@ -49,6 +50,25 @@ func DashboardHandler(key string, replace func([]core.DashboardParcel, time.Time
 		mac.Write(body)
 		if !hmac.Equal([]byte(signature), []byte(hex.EncodeToString(mac.Sum(nil)))) {
 			w.WriteHeader(http.StatusUnauthorized)
+			return
+		}
+		// A distinct signed payload cannot be mistaken for a snapshot.
+		if bytes.HasPrefix(body, []byte("reserve:")) {
+			at, err := time.Parse(time.RFC3339Nano, string(body[len("reserve:"):]))
+			now := time.Now().UTC()
+			if err != nil || at.After(now) || now.Sub(at) > time.Minute {
+				w.WriteHeader(http.StatusBadRequest)
+				return
+			}
+			wait, err := reserve(now)
+			if err != nil {
+				w.WriteHeader(http.StatusServiceUnavailable)
+			} else if wait > 0 {
+				w.Header().Set("Retry-After", strconv.FormatInt(int64((wait-1)/time.Second)+1, 10))
+				w.WriteHeader(http.StatusTooManyRequests)
+			} else {
+				w.WriteHeader(http.StatusNoContent)
+			}
 			return
 		}
 		var s snapshot

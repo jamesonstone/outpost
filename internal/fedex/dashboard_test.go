@@ -99,7 +99,7 @@ func TestDashboardHandler(t *testing.T) {
 					t.Error("lost pickup")
 				}
 				return nil
-			})
+			}, func(time.Time) (time.Duration, error) { t.Fatal("unexpected reservation"); return 0, nil })
 			w := httptest.NewRecorder()
 			h.ServeHTTP(w, req)
 			want := 0
@@ -110,5 +110,35 @@ func TestDashboardHandler(t *testing.T) {
 				t.Errorf("status=%d calls=%d response length=%d", w.Code, calls, w.Body.Len())
 			}
 		})
+	}
+}
+
+func TestSignedDashboardReservation(t *testing.T) {
+	const key = "synthetic-dashboard-integration-key"
+	calls := 0
+	handler := DashboardHandler(key, func([]core.DashboardParcel, time.Time) error { t.Fatal("unexpected snapshot"); return nil }, func(time.Time) (time.Duration, error) {
+		calls++
+		if calls == 1 {
+			return 0, nil
+		}
+		return time.Hour - time.Millisecond, nil
+	})
+	for _, test := range []struct {
+		age    time.Duration
+		status int
+		retry  string
+	}{
+		{2 * time.Minute, 400, ""}, {0, 204, ""}, {0, 429, "3600"},
+	} {
+		body := "reserve:" + time.Now().UTC().Add(-test.age).Format(time.RFC3339Nano)
+		mac := hmac.New(sha256.New, []byte(key))
+		mac.Write([]byte(body))
+		r := httptest.NewRequest(http.MethodPost, DashboardPath, strings.NewReader(body))
+		r.Header.Set("X-Outpost-Signature", hex.EncodeToString(mac.Sum(nil)))
+		w := httptest.NewRecorder()
+		handler.ServeHTTP(w, r)
+		if w.Code != test.status || w.Header().Get("Retry-After") != test.retry {
+			t.Fatal("incorrect reservation response")
+		}
 	}
 }
