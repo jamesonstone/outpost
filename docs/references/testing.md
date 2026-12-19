@@ -27,3 +27,15 @@ approved read access, persistent-volume and backup owner, verified source
 classification/retention/query budget, workspace/channel and credential approval,
 and a chosen future activation cutoff. Do not substitute these synthetic tests
 for deployed coverage or delivery evidence.
+
+## Dashboard fixture
+
+Run `npm ci`, `npx playwright install --with-deps chromium --only-shell`
+and `npm test` in `watcher/`. Then run `OUTPOST_TEST_BROWSER=1 make integration`
+from the root with the isolated `OUTPOST_TEST_DSN`. The test sends a signed
+snapshot from synthetic Chromium content and a mock Basic Track API to a
+loopback handler. Tests cover empty input, 30-number batches, a failed later
+batch, the hourly reservation and expiry across restarts. The suite exercises
+PostgreSQL, the ledger, a restart, comparator replies, timing inference and
+duplicate suppression against the Slack fixture. The login tests intercept
+all browser requests. No carrier account or live Slack credentials are needed.

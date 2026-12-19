@@ -43,7 +43,11 @@ func TestPossibleMatches(t *testing.T) {
 				p.References = append(p.References, digest(r))
 			}
 			got := ""
-			if d := p.match(num, tt.orders); d != nil {
+			d, timing := p.match(num, tt.orders)
+			if timing != (tt.name == "inclusive") {
+				t.Fatal("unexpected timing inference")
+			}
+			if d != nil {
 				got = d.Event.OrderID
 			}
 			if got != tt.want {

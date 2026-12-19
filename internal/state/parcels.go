@@ -22,6 +22,10 @@ type parcel struct {
 	Matched    bool
 }
 
+func (s *Store) parcelsEnabled() bool {
+	return s.policy.FedExDashboard || s.policy.FedExPostalCode != ""
+}
+
 func digest(value string) [32]byte {
 	return sha256.Sum256([]byte(strings.ToUpper(strings.TrimSpace(value))))
 }
@@ -47,21 +51,25 @@ func (s *Store) ObserveParcel(number string, pickup time.Time, refs []string, no
 		if p.Pickup.IsZero() || pickup.Before(p.Pickup) {
 			p.Pickup = pickup.UTC()
 		}
-		for _, v := range refs {
-			if strings.TrimSpace(v) == "" {
-				continue
-			}
-			h := digest(v)
-			if !slices.Contains(p.References, h) {
-				p.References = append(p.References, h)
-			}
-			// Multiple distinct references preclude a unique reference match.
-			if len(p.References) >= 2 {
-				break
-			}
-		}
+		p.addReferences(refs)
 		return put(b, number, p)
 	})
+}
+
+func (p *parcel) addReferences(refs []string) {
+	for _, v := range refs {
+		if strings.TrimSpace(v) == "" {
+			continue
+		}
+		h := digest(v)
+		if !slices.Contains(p.References, h) {
+			p.References = append(p.References, h)
+		}
+		// Multiple distinct references preclude a unique reference match.
+		if len(p.References) >= 2 {
+			break
+		}
+	}
 }
 
 type candidate struct {
@@ -71,7 +79,7 @@ type candidate struct {
 
 // Evaluate all eligible placements together. Never resolve contradictory
 // evidence by falling back to proximity or picking the closest order.
-func (p parcel) match(number string, orders []candidate) *core.Delivery {
+func (p parcel) match(number string, orders []candidate) (*core.Delivery, bool) {
 	var strong, recent *core.Delivery
 	count := 0
 	for i := range orders {
@@ -81,12 +89,12 @@ func (p parcel) match(number string, orders []candidate) *core.Delivery {
 		byRef := slices.Contains(p.References, digest(d.Event.OrderID))
 		if byNumber || byRef {
 			if strong != nil || len(p.References) > 1 || (len(p.References) > 0 && !byRef) || (len(o.numbers) > 0 && !byNumber) {
-				return nil
+				return nil, false
 			}
 			strong = d
 		}
 		age := p.Pickup.Sub(d.Event.PlacedAt)
-		if age >= 0 && age <= 24*time.Hour {
+		if !p.Pickup.IsZero() && age >= 0 && age <= 24*time.Hour {
 			if len(o.numbers) == 0 {
 				recent = d
 			}
@@ -94,12 +102,12 @@ func (p parcel) match(number string, orders []candidate) *core.Delivery {
 		}
 	}
 	if strong != nil {
-		return strong
+		return strong, false
 	}
-	if len(p.References) == 0 && count == 1 {
-		return recent
+	if len(p.References) == 0 && count == 1 && recent != nil {
+		return recent, true
 	}
-	return nil
+	return nil, false
 }
 
 // Match only at sweep completion. A partial page could hide another order.
@@ -107,6 +115,12 @@ func (s *Store) matchParcels(tx *bolt.Tx, now time.Time) error {
 	b := tx.Bucket(parcels)
 	if b == nil {
 		return nil
+	}
+	if s.policy.FedExDashboard {
+		fresh, err := dashboardFresh(tx, now)
+		if err != nil || !fresh {
+			return err
+		}
 	}
 	var orders []candidate
 	if index := tx.Bucket(candidates); index != nil {
@@ -125,35 +139,56 @@ func (s *Store) matchParcels(tx *bolt.Tx, now time.Time) error {
 			return err
 		}
 	}
-	var expired, matched []string
+	var expired []string
+	// Defer writes until after ForEach to avoid invalidating its cursor.
+	changes := make(map[string]parcel)
 	err := b.ForEach(func(k, v []byte) error {
 		var p parcel
 		if err := json.Unmarshal(v, &p); err != nil {
 			return err
 		}
-		if now.Sub(p.Pickup) > parcelLifetime {
+		if !s.policy.FedExDashboard && now.Sub(p.Pickup) > parcelLifetime {
 			expired = append(expired, string(k))
 			return nil
 		}
-		if p.Matched {
+		if p.Matched && !s.policy.FedExDashboard {
 			return nil
 		}
-		d := p.match(string(k), orders)
-		if d == nil || d.Conflicted || d.Status != "delivered" {
+		if p.Matched {
+			p.Matched = false
+			changes[string(k)] = p
+		}
+		d, timing := p.match(string(k), orders)
+		if d == nil || d.Conflicted || d.Status != "delivered" || d.Receipt.Channel != s.policy.Channel || d.Receipt.Timestamp == "" {
 			return nil
 		}
 		event := d.Event
 		event.Kind = "fedex_possible"
 		event.TrackingNumber = string(k)
 		event.ID = "fedex:" + string(k)
-		event.PlacedAt = p.Pickup
+		event.TimingInferred = timing
+		if !p.Pickup.IsZero() {
+			event.PlacedAt = p.Pickup
+		}
 		key := s.policy.Key(event)
-		if tx.Bucket([]byte("deliveries")).Get([]byte(key)) == nil {
+		var old core.Delivery
+		if err := get(tx.Bucket([]byte("deliveries")), key, &old); err != nil {
+			return err
+		}
+		if old.Key == "" {
 			if err := save(tx, core.Delivery{Key: key, Event: event, Hash: core.PayloadHash(event), Status: "pending", Due: now.UTC()}); err != nil {
 				return err
 			}
 		}
-		matched = append(matched, string(k))
+		if old.Key != "" && (old.Event.OrderID != event.OrderID || old.Event.Tenant != event.Tenant ||
+			old.Event.TimingInferred != timing || !old.Event.PlacedAt.Equal(event.PlacedAt)) {
+			return nil
+		}
+		p.Matched = true
+		if !s.policy.FedExDashboard {
+			p.References = nil
+		}
+		changes[string(k)] = p
 		return nil
 	})
 	if err != nil {
@@ -164,12 +199,8 @@ func (s *Store) matchParcels(tx *bolt.Tx, now time.Time) error {
 			return err
 		}
 	}
-	for _, key := range matched {
-		var p parcel
-		if err := get(b, key, &p); err != nil {
-			return err
-		}
-		if err := put(b, key, parcel{Pickup: p.Pickup, Matched: true}); err != nil {
+	for key, p := range changes {
+		if err := put(b, key, p); err != nil {
 			return err
 		}
 	}

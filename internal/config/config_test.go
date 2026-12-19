@@ -34,6 +34,9 @@ func TestRecoveryAndAudienceConfiguration(t *testing.T) {
 		ok    bool
 	}{
 		{`,"new_state_policy":"from_startup","workspace_id":"T123","allowed_user_ids":["U123"]}`, true},
+		{`,"fedex_dashboard":true}`, false},
+		{`,"fedex_dashboard":true,"workspace_id":"T123","allowed_user_ids":["U123"],"new_state_policy":"from_startup"}`, true},
+		{`,"fedex_dashboard":true,"fedex_postal_code":"12345","workspace_id":"T123","allowed_user_ids":["U123"]}`, false},
 		{`,"fedex_postal_code":"12345"}`, false},
 		{`,"fedex_postal_code":"12345","workspace_id":"T123","audience_policy":"workspace_public","new_state_policy":"from_startup"}`, true},
 		{`,"fedex_postal_code":"1234","workspace_id":"T123","audience_policy":"workspace_public"}`, false},

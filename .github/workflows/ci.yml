@@ -31,10 +31,18 @@ jobs:
           cache: true
       - run: test -z "$(gofmt -l cmd internal tests)"
       - run: go vet ./...
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - run: npm ci && npx playwright install --with-deps chromium --only-shell && npm test
+        working-directory: watcher
       - run: make integration
+        env:
+          OUTPOST_TEST_BROWSER: "1"
       - run: make build
   container:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
       - run: docker build --tag outpost:test .
+      - run: docker build --tag outpost-watcher:test watcher

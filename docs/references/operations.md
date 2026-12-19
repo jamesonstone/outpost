@@ -175,6 +175,90 @@ pending placement and uses its Slack receipt for the thread. If the placement
 predates activation or lacks a usable receipt, the comparator alert stands
 alone with the order ID and link. A projection cannot inject parcel alerts.
 
+### Advanced Tracking watcher
+
+This optional process reads the US English [Advanced Tracking dashboard](https://www.fedex.com/en-us/tracking/advanced.html).
+It discovers moving shipments with the inbound filter. It uses the
+[Basic Integrated Visibility API](https://developer.fedex.com/api/en-us/catalog/track/docs.html)
+for status and detailed scans. No paid subscription is required for this
+workflow. It makes no
+shipment, subscription, notification or account changes. Confirm FedEx
+authorization for automated reads and internal alerts before use. Review
+[sections 2 and 25 of the US terms](https://www.fedex.com/en-us/terms-of-use.html).
+Use a dedicated login scoped to the intended receiving facility. A dashboard
+can combine multiple accounts and addresses. Verify the scope before enabling
+dispatch. The watcher cannot discover parcels that the dashboard omits.
+
+1. Configure a guarded Slack audience approved for tracking links. Set
+   `fedex_dashboard` to true and omit `fedex_postal_code`. Dashboard mode
+   is off by default and excludes the webhook. Use a distinct source ID per
+   facility. A policy change requires a fresh ledger and approved cutoff.
+   Preserve the prior state for rollback. Orders without a placement receipt
+   in this ledger cannot receive tracking replies.
+2. Run Outpost and the watcher in the same trusted network namespace.
+   Bind Outpost to IPv4 loopback. Give both processes a dedicated random
+   `OUTPOST_DASHBOARD_KEY` of at least 32 bytes through a secret manager.
+   Give only the watcher `OUTPOST_FEDEX_USER` and `OUTPOST_FEDEX_PASSWORD`
+   for the browser. Supply separate approved production Basic Track
+   credentials as `OUTPOST_FEDEX_CLIENT_ID` and `OUTPOST_FEDEX_CLIENT_SECRET`.
+   Missing credentials stop startup. Never reuse the dashboard login for OAuth.
+   Keep database and Slack credentials out of the watcher. Never expose the
+   internal listener publicly. Disable body logging and browser tracing.
+3. Set `OUTPOST_DASHBOARD_PORT` on the watcher if the listener uses a port
+   other than 8080. The watcher sends a signed snapshot to
+   `/internal/fedex/dashboard` over loopback. Keep both clocks synchronized.
+   Only tracking numbers, references and pickup timestamps cross the relay
+   along with the capture time. Outpost hashes the reference values.
+4. Verify that the API returns the same tracking number, active status and
+   detailed scan history. Only an actual pickup event (`PU`) with a known
+   UTC offset supports timing. Label creation, dashboard times and delivery
+   estimates cannot establish pickup. A missing pickup still permits a unique
+   tracking or order reference match. Contradictory pickups, future scans,
+   terminal events and pickup dates older than seven days suppress suggestions.
+5. Build the watcher with `docker build -t outpost-watcher watcher`. For local
+   use, install Node.js 22 or later and run these commands from `watcher/`.
+   Inject the secrets only when starting the watcher.
+
+   ```sh
+   npm ci
+   npx playwright install --with-deps chromium --only-shell
+   npm start
+   ```
+
+   Start one long-running watcher per account. It scans immediately if
+   eligible and then once per hour. Outpost reserves each attempt in the
+   ledger before the browser contacts FedEx. Failed attempts count. Restarts
+   and watchers sharing the same ledger wait for the remaining interval.
+   A new ledger has no prior reservation. Avoid overlapping deployments
+   and wait an hour after the last scan when replacing a ledger.
+
+   The watcher closes the page between scans and reuses the session in
+   memory. It deduplicates active numbers and skips OAuth and tracking calls
+   on empty cycles. Otherwise it requests one token and sends one detailed
+   lookup per batch of at most 30 numbers. No immediate retries occur.
+   A failed batch discards the cycle. Check logs for incomplete cycles.
+   The watcher tries again next hour. A browser sign-in challenge or failure
+   to reserve the next scan stops the watcher. Investigate before restarting.
+   The hourly limit is fixed. Remove any previous
+   `OUTPOST_DASHBOARD_INTERVAL_SECONDS` setting. Order sweeps and Slack
+   retries do not contact FedEx.
+6. Verify a complete scan with isolated state and dispatch off. Compare active
+   counts and pickup evidence with the approved account. Monitor the watcher
+   exit status separately from Outpost health. Dispatch off still queues
+   messages. Never reuse the test ledger for live delivery. To roll back,
+   stop the watcher and restore the previous config, binary and ledger.
+
+The dashboard needs the tracking number, status and reference columns visible.
+The watcher requires complete coverage of the filtered grid and a unique
+API result for every requested number. A missing row, conflicting duplicate,
+changed count or more than 500 rows prevents submission. An explicit empty inbound
+view clears prior observations. Snapshots over five minutes old are rejected.
+An accepted snapshot is valid only until the next hourly scan is due.
+A failed refresh cannot extend its life. Pending replies wait for fresh
+evidence and a complete order sweep. A removed parcel cannot be claimed. One tracking number can generate at most one logical
+suggestion per ledger, even if a later order becomes a candidate. Recycled
+numbers can therefore be suppressed.
+
 ### Account webhook
 
 1. Use a dedicated [FedEx Advanced Integrated Visibility account subscription](https://developer.fedex.com/api/en-us/catalog/shipment-visibility-webhook/docs.html).
@@ -203,6 +287,8 @@ ZIP filtering cannot distinguish facilities in the same ZIP. Use a dedicated
 feed. The ledger stores the tracking number, pickup time and normalized
 reference hashes. Raw contact and reference text are discarded.
 
+### Matching and delivery
+
 At the end of each full sweep, compare each parcel to eligible placements.
 A unique tracking number or trimmed, case-insensitive order ID reference
 takes priority. Conflicting numbers, multiple references and unresolved
@@ -211,9 +297,10 @@ exactly one placement in the 24 hours up to and including pickup and no
 different tracking number on it. Only a delivered, conflict-free placement
 can receive a suggestion. Late commits can change the available evidence.
 
-A suggestion is a threaded, explicitly unconfirmed FedEx link. Verify it
-before use. Outpost never changes the order. Unmatched parcels can gain
-evidence during later sweeps. The observation expires after seven days.
+A suggestion contains an unconfirmed FedEx link. Only the original placement
+thread can receive it. Timing-only replies explicitly identify the inference.
+Verify the match before use. Outpost never changes the order. Unmatched parcels can gain
+evidence during later sweeps. Webhook observations expire after seven days.
 A committed suggestion consumes the parcel even if Slack needs a retry.
 The delivery ledger retains the alert and tracking number under its existing
 backup and retention policy. Treat state and inspection output as sensitive.
